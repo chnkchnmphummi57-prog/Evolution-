@@ -22,7 +22,7 @@ public final class HudOverlay {
     public static void render(DrawContext g, RenderTickCounter tick) {
         MinecraftClient mc = MinecraftClient.getInstance();
         ModConfig cfg = ModConfig.get();
-        CameraSmoother.frame(mc, Math.min(2f, tick.getDynamicDeltaTicks()));
+        CameraSmoother.frame(mc);
         if (!cfg.hudVisible || mc.options.hudHidden || mc.player == null) return;
 
         TextRenderer tr = mc.textRenderer;

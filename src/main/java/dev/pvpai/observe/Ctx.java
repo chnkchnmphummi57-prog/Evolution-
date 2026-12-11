@@ -16,6 +16,9 @@ import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.Registries;
+import net.minecraft.registry.entry.RegistryEntry;
+import net.minecraft.entity.effect.StatusEffect;
+import net.minecraft.util.math.BlockPos;
 import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.math.Box;
@@ -33,8 +36,8 @@ public final class Ctx {
     public int hurtTime, tHurtTime;
     public boolean onGround, sprinting, tOnGround, crosshairOnTarget;
     public boolean tBlocking, tSwinging, usingItem, offhandShield, offhandTotem, offhandEmpty, holdingAxe;
-    public int selectedSlot, swordSlot = -1, axeSlot = -1, foodSlot = -1, totemSlot = -1, maceSlot = -1, windSlot = -1, potSlot = -1, spearSlot = -1, pearlSlot = -1, food = 20;
-    public double fallDistance, dyFeet;        // dyFeet: opponent feet minus our feet (positive = above us)
+    public int selectedSlot, swordSlot = -1, axeSlot = -1, foodSlot = -1, totemSlot = -1, maceSlot = -1, windSlot = -1, potSlot = -1, spearSlot = -1, pearlSlot = -1, boostSlot = -1, boostSplashSlot = -1, food = 20;
+    public double fallDistance, dyFeet, tAltitude;    // tAltitude: how far above the ground the opponent is        // dyFeet: opponent feet minus our feet (positive = above us)
     public float tYaw, tPitch;
 
     public static Ctx build(ClientPlayerEntity p, LivingEntity t) {
@@ -79,6 +82,12 @@ public final class Ctx {
         }
         c.crosshairOnTarget = vanilla && serverLook;
 
+        if (mc.world != null) {                    // opponent height above the ground (air blocks below their feet)
+            BlockPos tp = t.getBlockPos();
+            int air = 0;
+            while (air < 40 && !solid(mc, tp.down(air + 1))) air++;
+            c.tAltitude = (t.getY() - tp.getY()) + air;
+        }
         c.tBlocking = t.isBlocking();
         c.tSwinging = t.handSwinging;
         scan(c, p);
@@ -95,6 +104,23 @@ public final class Ctx {
         c.onGround = p.isOnGround(); c.sprinting = p.isSprinting(); c.hurtTime = p.hurtTime;
         scan(c, p);
         return c;
+    }
+
+    private static boolean solid(MinecraftClient mc, BlockPos bp) {
+        return !mc.world.getBlockState(bp).getCollisionShape(mc.world, bp).isEmpty();
+    }
+
+    /** Boost effects the escape routine drinks or throws, when the player does not already have them. */
+    private static final java.util.List<RegistryEntry<StatusEffect>> BOOSTS = java.util.List.of(
+            StatusEffects.STRENGTH, StatusEffects.SPEED, StatusEffects.RESISTANCE, StatusEffects.REGENERATION, StatusEffects.ABSORPTION);
+
+    private static boolean isBoost(ItemStack s, ClientPlayerEntity p) {
+        PotionContentsComponent pc = s.get(DataComponentTypes.POTION_CONTENTS);
+        if (pc == null) return false;
+        for (StatusEffectInstance e : pc.getEffects()) {
+            for (RegistryEntry<StatusEffect> b : BOOSTS) if (e.getEffectType().equals(b) && !p.hasStatusEffect(b)) return true;
+        }
+        return false;
     }
 
     private static void scan(Ctx c, ClientPlayerEntity p) {
@@ -120,6 +146,8 @@ public final class Ctx {
                 if (c.spearSlot < 0 && Registries.ITEM.getId(s.getItem()).getPath().endsWith("_spear")) c.spearSlot = i;
                 if (c.foodSlot < 0 && (s.isOf(Items.GOLDEN_APPLE) || s.isOf(Items.ENCHANTED_GOLDEN_APPLE))) c.foodSlot = i;
                 if (c.potSlot < 0 && s.isOf(Items.SPLASH_POTION) && isHealing(s)) c.potSlot = i;
+                if (c.boostSplashSlot < 0 && s.isOf(Items.SPLASH_POTION) && isBoost(s, p)) c.boostSplashSlot = i;
+                if (c.boostSlot < 0 && s.isOf(Items.POTION) && isBoost(s, p)) c.boostSlot = i;
             }
         }
         if (p.getMainHandStack().isIn(ItemTags.SWORDS)) c.swordSlot = c.selectedSlot;

@@ -5,27 +5,43 @@ import dev.pvpai.config.Kit;
 import dev.pvpai.config.ModConfig;
 import dev.pvpai.observe.Ctx;
 
+import java.util.Random;
+
 /**
  * Mace chain, one step per tick:
- *  (optional) PEARL CATCH: look up, throw an ender pearl, wait pearlDelay ticks
+ *  (optional, pearlGround) look up, throw a pearl, wait pearlDelay ticks
  *  AIM    look straight down (an instant snap, so the charge lands at your feet)
  *  SELECT switch to the wind charge, then jump and throw on the SAME tick
- *  FLY    go back to the weapon, steer at the opponent. If the opponent is blocking: axe their shield mid-air first (stun slam)
+ *  FLY    steer at the opponent while holding the wind charge (its attack bar refills in ~5 ticks, so the swap to the mace is instant).
+ *         Mid-air pearl (pearlAir): when the opponent is far or high, throw a pearl at them, aimed from distance and height.
+ *         If the opponent is blocking: axe their shield first (stun slam), then slam.
  *  SMASH  hit while falling more than 1.5 blocks
- * After a smash that lands the chain keeps going with a short cooldown instead of dropping back to normal fighting.
- * Needs a wind charge in the hotbar and the Mace kit. With a sword in the hotbar the weapon swap uses the sword's charge.
- * Every reason it is NOT running is written to `state`, which the HUD shows.
+ * Reactions when the opponent is ABOVE you: shield up, or with pearlInsteadOfShield % a pearl catch instead; when they come back
+ * down (you blocked), pearl catch and slam them (pearlAfterBlock).
+ * After a smash that lands the chain keeps going with a short cooldown. Every reason it is NOT running is written to `state`.
  */
 public final class MaceController {
     private enum P { IDLE, PAIM, PSEL, PWAIT, AIM, SELECT, FLY }
 
     private P p = P.IDLE;
-    private int ticks, cooldown, awaitHit, stunWait, chain, pearlCooldown, pearlWait;
-    private boolean stunDone;
+    private int ticks, cooldown, awaitHit, stunWait, chain, pearlCooldown, pearlWait, aboveTicks, air, rollCtr;
+    private boolean stunDone, wasAbove, airDone, airForce;
     private float smashHealth;
+    private final Random rng = new Random();
+    public boolean smart;
     public String state = "";
 
-    public void reset() { p = P.IDLE; ticks = 0; cooldown = 0; awaitHit = 0; stunWait = 0; chain = 0; pearlCooldown = 0; pearlWait = 0; stunDone = false; state = ""; }
+    public void reset() {
+        p = P.IDLE; ticks = 0; cooldown = 0; awaitHit = 0; stunWait = 0; chain = 0; pearlCooldown = 0; pearlWait = 0;
+        aboveTicks = 0; air = 0; stunDone = false; wasAbove = false; airDone = false; airForce = false; state = "";
+    }
+
+    private boolean chance(int pct) {
+        if (pct <= 0) return false;
+        if (pct >= 100) return true;
+        if (smart) return rng.nextInt(100) < pct;
+        return (rollCtr++ % Math.max(1, Math.round(100f / pct))) == 0;
+    }
 
     /** @return true while the combo is driving the action. */
     public boolean apply(Action a, Ctx c, ModConfig cfg) {
@@ -49,12 +65,22 @@ public final class MaceController {
             }
         }
 
+        // The opponent above us: the shield (Utility) is the default. Sometimes a pearl catch instead, and one after we blocked.
+        boolean above = c.dyFeet >= cfg.shieldAboveHeight && Math.hypot(c.dx, c.dz) <= 8.0;
+        boolean rising = above && !wasAbove, falling = !above && wasAbove && aboveTicks >= 3;
+        aboveTicks = above ? aboveTicks + 1 : 0;
+        wasAbove = above;
+        boolean pearlReady = cfg.pearlCatch && c.pearlSlot >= 0 && pearlCooldown == 0;
+        boolean force = false;
+        if (p == P.IDLE && pearlReady && c.onGround) {
+            if (rising && chance(cfg.pearlInsteadOfShield)) force = true;          // pearl catch instead of the shield
+            else if (falling && cfg.pearlAfterBlock) force = true;                  // we blocked it: counter
+        }
+
         int smashSlot = c.maceSlot >= 0 ? c.maceSlot : Utility.weaponSlot(c, cfg);
-        // The mace sequence must leave the wind charge immediately after throwing it.
-        // Keep the mace selected throughout flight; do not route through the sword's
-        // attribute-swap path, which made the requested wind-charge -> mace transition
-        // depend on a second late slot change at impact.
-        int hold = smashSlot;
+        int holder = Utility.holderSlot(c, cfg);                                  // wind charge (bar refills in ~5 ticks) or sword
+        boolean swap = cfg.attributeSwap && holder >= 0 && smashSlot >= 0 && smashSlot != holder;
+        int hold = swap ? holder : smashSlot;                                      // what we hold while the weapon "charges"
 
         if (p == P.IDLE) {
             String why = cooldown > 0 ? "cooldown " + cooldown
@@ -62,11 +88,13 @@ public final class MaceController {
                     : c.dist < 1.5 ? "opponent too close"
                     : c.dist > 14.0 ? String.format("opponent too far (%.0f)", c.dist)
                     : c.health <= cfg.retreatHealth ? "health too low"
+                    : (cfg.maceShield && above) ? "opponent above, shield up"
                     : c.tHurtTime > 1 ? "opponent in hurt frames"
                     : null;
-            if (why != null) { state = "mace: waiting (" + why + ")" + (chain > 0 ? ", chain " + chain : ""); return false; }
-            p = (cfg.pearlCatch && c.pearlSlot >= 0 && pearlCooldown == 0) ? P.PAIM : P.AIM;
-            ticks = 0; stunDone = false;
+            if (!force && why != null) { state = "mace: waiting (" + why + ")" + (chain > 0 ? ", chain " + chain : ""); return false; }
+            airForce = force;                                                      // a reaction chain always uses the mid-air pearl
+            p = (cfg.pearlGround && pearlReady && !force) ? P.PAIM : P.AIM;
+            ticks = 0; stunDone = false; airDone = false; air = 0;
         }
 
         a.attack = false; a.use = false;
@@ -76,8 +104,8 @@ public final class MaceController {
         switch (p) {
             case PAIM -> {
                 a.aim = true; a.snapAim = true; a.goalPitch = -cfg.pearlPitch; a.goalYaw = c.yawToTarget;     // look up, instantly
-                if (c.pitch <= -(cfg.pearlPitch - 8)) { a.selectSlot = c.pearlSlot; p = P.PSEL; ticks = 0; }  // arrived: take the pearl now
-                else if (ticks > 6) { p = P.AIM; pearlCooldown = 40; ticks = 0; }                            // could not look up: skip the pearl
+                if (c.pitch <= -(cfg.pearlPitch - 8)) { a.selectSlot = c.pearlSlot; p = P.PSEL; ticks = 0; }
+                else if (ticks > 6) { p = P.AIM; pearlCooldown = 40; ticks = 0; }
                 state = "mace: look up (pearl)";
             }
             case PSEL -> {
@@ -92,14 +120,8 @@ public final class MaceController {
                 else state = "mace: pearl";
             }
             case PWAIT -> {
-                // The pearl is already thrown. Explicitly select the wind charge for every
-                // wait tick, then hand off to AIM so the normal charge/jump sequence continues.
-                a.use = false;
-                a.selectSlot = c.windSlot;
-                if (--pearlWait <= 0) {
-                    p = P.AIM;
-                    ticks = 0;
-                }
+                a.selectSlot = c.windSlot;                                                                  // wind charge in hand, AFTER the pearl
+                if (--pearlWait <= 0) { p = P.AIM; ticks = 0; }
                 state = "mace: waiting for the pearl (" + Math.max(0, pearlWait) + ")";
             }
             case AIM -> {
@@ -124,6 +146,21 @@ public final class MaceController {
                 boolean hurtOk = !cfg.hurtGuard || c.tHurtTime <= 1;
                 boolean inReach = c.reachDist <= cfg.reach - cfg.reachMargin;
 
+                // Mid-air pearl, aimed from how far and how high the opponent is.
+                boolean airWanted = pearlReady && (cfg.pearlAir || airForce) && !airDone && !c.onGround && c.velY < 0.3
+                        && (airForce || c.dist >= cfg.pearlMinDist || c.tAltitude >= cfg.pearlMinHeight);
+                if (airWanted || air == 1) {
+                    PearlAim.Result r = PearlAim.solve(Math.hypot(c.dx, c.dz), c.dy);
+                    a.aim = true; a.snapAim = true; a.goalYaw = c.yawToTarget; a.goalPitch = (float) r.pitch;
+                    a.selectSlot = c.pearlSlot;
+                    if (air == 0) { air = 1; state = "mace: pearl (mid-air), aiming"; }
+                    else if (c.selectedSlot == c.pearlSlot) {
+                        a.use = true; air = 0; airDone = true; pearlCooldown = cfg.pearlCooldownTicks;
+                        state = "mace: pearl thrown (mid-air)";
+                    } else state = "mace: pearl (mid-air)";
+                    return true;
+                }
+
                 // Stun slam: opponent blocking in the air -> axe their shield first (works at any charge), then slam.
                 if (cfg.stunSlam && c.tBlocking && !stunDone && c.axeSlot >= 0 && !c.onGround && inReach && aimed) {
                     a.selectSlot = c.axeSlot; a.attack = true;
@@ -133,12 +170,12 @@ public final class MaceController {
                 }
                 if (stunDone && stunWait > 0) { stunWait--; a.selectSlot = hold; state = "mace: stun slam wait"; return true; }
 
-                // We are holding the mace during flight, so use the mace's charge threshold.
-                boolean charged = stunDone || c.cooldown >= 0.6f || ticks > 30;
+                boolean charged = stunDone || (swap ? c.cooldown >= 0.92f : (c.cooldown >= 0.6f || ticks > 30));
                 boolean shielded = c.tBlocking && !stunDone;                                      // a slam into a raised shield does nothing
                 boolean smash = !c.onGround && c.velY < 0 && c.fallDistance > 1.5 && inReach && aimed && hurtOk && charged && !shielded;
-                if (smash) {
-                    a.selectSlot = smashSlot;
+                boolean teleported = airDone && inReach && aimed && hurtOk && c.cooldown >= 0.92f && !shielded;   // pearled next to them: just hit
+                if (smash || teleported) {
+                    if (swap || stunDone) a.selectSlot = smashSlot;                               // attribute swap: borrowed bar, mace hit
                     a.attack = true;
                     p = P.IDLE; cooldown = cfg.windCooldownTicks;
                     awaitHit = 10; smashHealth = c.tHealth;

@@ -5,7 +5,20 @@ left-click a module to switch it, right-click it for its settings. `]` toggles t
 
 Build: push to GitHub and run the workflow, or `gradle build`. Needs Fabric API and YACL (YACL is only used for the server allowlist editor).
 
-## 0.7.5
+## 0.9.0
+- Movement fix: key presses follow the real key state every tick. Before, the bot kept a record of "keys I pressed"; when the game cleared
+  the keys (focus change, respawn, a screen) the record went stale and the keys were never pressed again.
+- Aim Lock: the camera follows the opponent's live position every frame with feed-forward, so a strafing opponent stays centred
+  (about 0.3 deg off at 144 FPS). It turns smoothly with a speed cap and never teleports. Control loop 240 Hz inside each frame.
+- Reach: hits from a 2.7-3.0 band (Min reach / Max reach), never walks closer. Ghost hits can no longer shrink the reach (it used to
+  collapse to about 2.4).
+- Mace: the wind charge is the held item between hits, so the mace swap is instant. Mid-air pearl aimed from distance and height,
+  shield-or-pearl choice when the opponent is above, pearl catch after blocking, stun slam.
+- Retreat: pearl away after a stun slam at low health or after a totem pop, then eat a golden apple, then boost potions.
+- Menu: new Aim category, Input moved to Settings, Mace split into Wind Charge Smash / Mace Defense / Pearl Catch / Spear Lunge.
+- dev-tests: 118 scripted checks.
+
+## 0.8.0
 - Uppercut: hit first, then jump N ticks later (adjustable: also together, or jump first), then S.
 - KB displacement: the hit now goes out on the turn-back tick (before that tick's rotation packet), which is what displaces the knockback.
   Flick angle, flick length and hit delay are adjustable.

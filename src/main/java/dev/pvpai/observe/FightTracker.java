@@ -39,7 +39,7 @@ public final class FightTracker {
         }
         while (!pendingAttacks.isEmpty() && tick - pendingAttacks.peekFirst() > 5) {   // no damage animation: ghost hit
             pendingAttacks.pollFirst(); ghosts++;
-            reachPenalty = Math.min(0.6, reachPenalty + 0.08);
+            reachPenalty = Math.min(0.10, reachPenalty + 0.03);   // small and capped: ghost hits are mostly aim, not reach
         }
         if (tick - lastHitTick > 25) combo = 0;                              // combo timed out
         if (c.hurtTime > prevHurt) {                                         // we got hit

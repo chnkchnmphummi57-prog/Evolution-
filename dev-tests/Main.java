@@ -1,4 +1,5 @@
 import dev.pvpai.act.Action;
+import dev.pvpai.act.AimMath;
 import dev.pvpai.config.*;
 import dev.pvpai.observe.Ctx;
 import dev.pvpai.observe.FightTracker;
@@ -6,6 +7,8 @@ import dev.pvpai.rules.StrictController;
 import dev.pvpai.rules.LungeController;
 import dev.pvpai.rules.MaceController;
 import dev.pvpai.rules.Utility;
+import dev.pvpai.rules.PearlAim;
+import dev.pvpai.rules.EscapeController;
 import net.minecraft.util.math.MathHelper;
 
 public class Main {
@@ -117,10 +120,10 @@ public class Main {
         check("3: jumps and throws on the SAME tick", a.jump && a.use && a.selectSlot == c.windSlot);
         c = world(); c.dist = 5; c.onGround = false; c.velY = 0.5; c.fallDistance = 0; c.selectedSlot = c.windSlot; a = new Action();
         m.apply(a, c, cfg);
-        check("4: flying: switches from the wind charge to the mace", a.selectSlot == c.maceSlot && !a.attack);
+        check("4: flying: holds the wind charge (its attack bar refills in ~5 ticks)", a.selectSlot == c.windSlot && !a.attack);
         c = world(); c.dist = 5; c.onGround = false; c.velY = -0.4; c.fallDistance = 3.0; c.reachDist = 2.7; c.cooldown = 1.0f; a = new Action();
         m.apply(a, c, cfg);
-        check("5: falling past 1.5 blocks in reach: smashes with the mace", a.attack && a.selectSlot == c.maceSlot);
+        check("5: falling past 1.5 blocks in reach: swaps from the wind charge to the mace and smashes at once", a.attack && a.selectSlot == c.maceSlot);
 
         System.out.println("Mace chain: does not break after a landed hit");
         m = new MaceController();
@@ -167,7 +170,7 @@ public class Main {
         check("then the mace slam, even though the bar is empty", a.attack && a.selectSlot == c.maceSlot);
 
         System.out.println("Mace: pearl catch");
-        m = new MaceController(); cfg.pearlCatch = true; cfg.pearlPitch = 85; cfg.pearlDelay = 3; cfg.pearlCooldownTicks = 100;
+        m = new MaceController(); cfg.pearlCatch = true; cfg.pearlGround = true; cfg.pearlPitch = 85; cfg.pearlDelay = 3; cfg.pearlCooldownTicks = 100;
         c = world(); c.pitch = 0; a = new Action(); m.apply(a, c, cfg);
         check("1: looks up", a.snapAim && a.goalPitch == -85f);
         c = world(); c.pitch = -84; a = new Action(); m.apply(a, c, cfg);
@@ -175,14 +178,8 @@ public class Main {
         c = world(); c.pitch = -84; c.selectedSlot = c.pearlSlot; a = new Action(); m.apply(a, c, cfg);
         check("3: throws it", a.use && a.selectSlot == c.pearlSlot);
         int wait = 0; boolean wind = false;
-        boolean windSelectedDuringWait = true;
-        for (int i = 1; i <= 8 && !wind; i++) {
-            c = world(); c.pitch = -84; a = new Action(); m.apply(a, c, cfg); wait = i;
-            if (a.snapAim && a.goalPitch == 90f) wind = true;
-            else windSelectedDuringWait &= a.selectSlot == c.windSlot;
-        }
-        check("4: switches to the wind charge during pearl delay", windSelectedDuringWait);
-        check("5: after the delay the wind-charge aim begins (" + wait + " ticks)", wind && wait >= 3 && wait <= 5);
+        for (int i = 1; i <= 8 && !wind; i++) { c = world(); c.pitch = -84; a = new Action(); m.apply(a, c, cfg); wait = i; if (a.snapAim && a.goalPitch == 90f) wind = true; }
+        check("4: after the delay the wind-charge sequence begins (" + wait + " ticks)", wind && wait >= 3 && wait <= 5);
 
         System.out.println("Mace: diagnostics");
         cfg = new ModConfig(); cfg.kit = Kit.SWORD; m = new MaceController(); c = world(); a = new Action();
@@ -205,41 +202,244 @@ public class Main {
     }
 
 
-    static void actionPriorityTests() {
-        System.out.println("Action arbitration: utility sequences keep ownership of their actions");
+    // ---------------------------------------------------------------- camera
+    static double[] simulate(double fps, boolean feedForward, double seconds, boolean bob) {
+        double strength = 40, maxSpeed = 1400, cone = 8; int hz = 240;
+        double omega = Math.toRadians(5.6 / 3.0 * 57.29578), ang = 0, dt = 1.0 / fps, t = 0, lastY, lastP;
+        double maxErr = 0; double[] out = new double[2];
+        double[] w0 = want(ang, 0, bob); double yaw = w0[0], pitch = w0[1]; lastY = w0[0]; lastP = w0[1];
+        while (t < seconds) {
+            int n = Math.max(1, (int) Math.ceil(dt * hz)); double h = dt / n;
+            for (int i = 0; i < n; i++) {
+                ang += omega * h; t += h;
+                double[] w = want(ang, t, bob);
+                double ffY = feedForward ? AimMath.wrap(w[0] - lastY) : 0, ffP = feedForward ? w[1] - lastP : 0;
+                lastY = w[0]; lastP = w[1];
+                AimMath.step(yaw, pitch, w[0], w[1], ffY, ffP, h, cone, strength, maxSpeed, 1.0, out);
+                yaw += out[0]; pitch += out[1];
+            }
+            double[] w = want(ang, t, bob);
+            if (t > 0.5) maxErr = Math.max(maxErr, Math.hypot(AimMath.wrap(w[0] - yaw), w[1] - pitch));
+        }
+        return new double[]{maxErr};
+    }
 
+    static double[] want(double ang, double t, boolean bob) {
+        double x = 3 * Math.cos(ang), z = 3 * Math.sin(ang), y = bob ? 0.6 * Math.sin(t * 9.0) : 0.0;
+        return new double[]{AimMath.yawTo(x, z), AimMath.pitchTo(x, y, z)};
+    }
+
+    /** Mirrors CameraSmoother: the opponent is only known at tick starts, velocity is estimated, the camera aims ahead within the tick.
+     *  Returns {steady frame worst, steady tick-start worst, tick-start worst around the reversal, frame worst 0.3 s after it}. */
+    static double[] pipeline(double fps, double leadMs, boolean reverse) {
+        double omega = 5.6 / 3.0, dt = 1.0 / fps, strength = 90, lockTick = 1.0;
+        java.util.function.DoubleUnaryOperator posAng = t -> omega * (reverse && t > 1.5 ? 3.0 - t : t);
+        double yaw = AimMath.yawTo(3, 0), pitch = 0, t = 0, nextTick = 0, tickT = 0, lastW = Double.NaN;
+        double cx = 3, cz = 0, vx = 0, vz = 0; boolean have = false;
+        double steadyFrame = 0, steadyTick = 0, revTick = 0, afterRev = 0; double[] out = new double[2];
+        while (t < 3.0) {
+            if (t + 1e-9 >= nextTick) {
+                double a = posAng.applyAsDouble(nextTick), nx = 3 * Math.cos(a), nz = 3 * Math.sin(a);
+                if (have) { vx = vx * 0.2 + (nx - cx) * 0.8; vz = vz * 0.2 + (nz - cz) * 0.8; }
+                cx = nx; cz = nz; have = true; tickT = nextTick;
+                double e = AimMath.wrap(AimMath.yawTo(cx, cz) - yaw);
+                boolean steady = !reverse || nextTick < 1.45;
+                if (nextTick > 0.3 && steady) steadyTick = Math.max(steadyTick, Math.abs(e));
+                if (reverse && nextTick > 1.5 && nextTick < 1.9) revTick = Math.max(revTick, Math.abs(e));
+                if (Math.abs(e) <= lockTick) yaw += e;
+                nextTick += 0.05; lastW = Double.NaN;
+            }
+            int n = Math.max(1, (int) Math.ceil(dt * 240)); double h = dt / n;
+            for (int i = 0; i < n; i++) {
+                t += h;
+                double lead = (t - tickT) / 0.05 + leadMs / 50.0;
+                double w = AimMath.yawTo(cx + vx * lead, cz + vz * lead);
+                double ff = Double.isNaN(lastW) ? 0 : AimMath.wrap(w - lastW); lastW = w;
+                AimMath.step(yaw, pitch, w, 0, ff, 0, h, 8, strength, 1400, 1.0, out);
+                yaw += out[0];
+            }
+            double a = posAng.applyAsDouble(t);
+            double fe = Math.abs(AimMath.wrap(AimMath.yawTo(3 * Math.cos(a), 3 * Math.sin(a)) - yaw));
+            if (t > 0.3 && (!reverse || t < 1.45)) steadyFrame = Math.max(steadyFrame, fe);
+            if (reverse && t > 1.8) afterRev = Math.max(afterRev, fe);
+        }
+        return new double[]{steadyFrame, steadyTick, revTick, afterRev};
+    }
+
+    static void aimTests() {
+        System.out.println("Camera: strafing opponent circling at 3 blocks (5.6 m/s = about 107 deg/s), perfect knowledge");
+        for (double fps : new double[]{30, 60, 144, 240, 360}) {
+            double[] r = simulate(fps, true, 3.0, false);
+            check(String.format("%.0f fps: stays on target within 0.15 deg (worst %.3f)", fps, r[0]), r[0] < 0.15);
+        }
+        double[] noFf = simulate(60, false, 3.0, false), ff = simulate(60, true, 3.0, false);
+        check(String.format("feed-forward matters: without it the camera lags %.2f deg, with it %.3f", noFf[0], ff[0]), noFf[0] > 1.0 && ff[0] < 0.15);
+        System.out.println("Camera: the real pipeline (positions only once per tick, estimated velocity, 144 fps)");
+        double[] st = pipeline(144, 0, false);
+        check(String.format("strafing: frame error stays under 0.7 deg (worst %.3f; the hitbox is about +-5.7 deg at 3 blocks)", st[0]), st[0] < 0.7);
+        check(String.format("strafing: error at the start of a tick (where the click is) under 0.7 deg (worst %.3f)", st[1]), st[1] < 0.7);
+        double[] rv = pipeline(144, 0, true);
+        check(String.format("opponent reverses: worst one-tick miss %.1f deg (physical limit, positions arrive every 50 ms)", rv[2]), rv[2] < 13.0);
+        check(String.format("...and the camera is back within 0.7 deg again 0.3 s later (worst %.3f)", rv[3]), rv[3] < 0.7);
+        double[] led = pipeline(144, 25, false);
+        check(String.format("a fixed 25 ms aim-ahead makes it worse (%.2f vs %.2f deg), which is why the default is auto", led[0], st[0]), led[0] > st[0]);
+        System.out.println("Camera: opponent jumping (pitch changes) while circling");
+        double[] bob = simulate(144, true, 3.0, true);
+        check(String.format("stays on target in pitch too (worst %.3f deg)", bob[0]), bob[0] < 0.6);
+        System.out.println("Camera: acquiring a target 120 degrees away (no teleport, no overshoot)");
+        {
+            double yaw = 120, pitch = 0, dt = 1.0 / 60, t = 0, maxRatio = 0, overshoot = 0; double[] out = new double[2];
+            double tCone = -1, tLock = -1;
+            for (int i = 0; i < 90; i++) {
+                int n = 4; double h = dt / n;
+                for (int j = 0; j < n; j++) {
+                    AimMath.step(yaw, pitch, 0, 0, 0, 0, h, 8, 40, 1400, 1.0, out);
+                    yaw += out[0]; pitch += out[1];
+                    maxRatio = Math.max(maxRatio, Math.hypot(out[0], out[1]) / (1400 * h));
+                    overshoot = Math.max(overshoot, -yaw);
+                    t += h;
+                }
+                if (tCone < 0 && Math.abs(yaw) < 8) tCone = t;
+                if (tLock < 0 && Math.abs(yaw) < 0.1) tLock = t;
+            }
+            check(String.format("never moves faster than the speed cap (max %.3f of cap)", maxRatio), maxRatio <= 1.0001);
+            check(String.format("no overshoot past the target (%.3f deg)", overshoot), overshoot < 1.0);
+            check(String.format("enters the lock cone after %.2f s and is locked (<0.1 deg) after %.2f s", tCone, tLock), tCone > 0 && tCone < 0.35 && tLock > 0 && tLock < 0.8);
+        }
+    }
+
+    static void pearlAimTests() {
+        System.out.println("Pearl aim: the solved pitch really lands the pearl on the target");
+        double[][] cases = {{6, 0}, {10, 0}, {20, -1.6}, {30, -1.6}, {8, 5}, {12, 8}, {5, 12}, {16, -6}};
+        for (double[] cs : cases) {
+            PearlAim.Result r = PearlAim.solve(cs[0], cs[1]);
+            double[] at = PearlAim.flight(r.pitch, r.ticks);
+            double miss = Math.hypot(at[0] - cs[0], at[1] - cs[1]);
+            check(String.format("target %.0f blocks away, %.1f up: pitch %.1f, lands within 1 block (%.2f) after %d ticks", cs[0], cs[1], r.pitch, miss, r.ticks), miss < 1.0);
+        }
+        PearlAim.Result up = PearlAim.solve(8, 10);
+        check("a target well above you needs a steeper upward throw than one level with you", up.pitch < PearlAim.solve(8, 0).pitch);
+    }
+
+    static MaceController flying(ModConfig cfg) {
+        MaceController m = new MaceController();
+        Ctx c = world(); c.pitch = 0; m.apply(new Action(), c, cfg);
+        c = world(); c.pitch = 88; m.apply(new Action(), c, cfg);
+        c = world(); c.pitch = 88; c.selectedSlot = c.windSlot; m.apply(new Action(), c, cfg);
+        return m;
+    }
+
+    static void maceReactionTests() {
+        System.out.println("Mace: mid-air pearl, aimed from distance and height");
+        ModConfig cfg = new ModConfig(); cfg.kit = Kit.MACE; cfg.pearlCatch = true; cfg.pearlAir = true; cfg.pearlMinDist = 6; cfg.pearlMinHeight = 3;
+        MaceController m = flying(cfg);
+        Ctx c = world(); c.onGround = false; c.velY = 0.2; c.dist = 8; c.dx = 8; c.dz = 0; c.dy = 1; c.selectedSlot = c.windSlot;
+        Action a = new Action(); m.apply(a, c, cfg);
+        PearlAim.Result r = PearlAim.solve(8, 1);
+        check("opponent 8 blocks away (limit 6): takes the pearl and aims at them from the distance (pitch " + a.goalPitch + ")", a.snapAim && a.selectSlot == c.pearlSlot && Math.abs(a.goalPitch - r.pitch) < 0.01);
+        c = world(); c.onGround = false; c.velY = 0.1; c.dist = 8; c.dx = 8; c.dy = 1; c.selectedSlot = c.pearlSlot; a = new Action(); m.apply(a, c, cfg);
+        check("next tick: throws it", a.use && a.selectSlot == c.pearlSlot);
+        m = flying(cfg);
+        c = world(); c.onGround = false; c.velY = 0.2; c.dist = 3; c.dx = 3; c.dy = 6; c.tAltitude = 6; a = new Action(); m.apply(a, c, cfg);
+        check("opponent only 3 blocks away but 6 up (limit 3): pearl catch because of the height", a.selectSlot == c.pearlSlot);
+        m = flying(cfg);
+        c = world(); c.onGround = false; c.velY = 0.2; c.dist = 3; c.dx = 3; c.dy = 0.5; c.tAltitude = 0.5; a = new Action(); m.apply(a, c, cfg);
+        check("close and low: no pearl, just flies", a.selectSlot != c.pearlSlot);
+
+        System.out.println("Mace: opponent above you");
+        cfg = new ModConfig(); cfg.kit = Kit.MACE; cfg.pearlCatch = true; cfg.maceShield = true; cfg.shieldAboveHeight = 2.0; cfg.pearlInsteadOfShield = 0;
+        m = new MaceController();
+        c = world(); c.dist = 5; c.dyFeet = 3.5; c.dx = 2; c.dz = 1; a = new Action();
+        boolean drove = m.apply(a, c, cfg);
+        check("opponent above, 0% pearl chance: no chain (the shield handles it)", !drove && m.state.contains("above"));
+        cfg.pearlInsteadOfShield = 100; m = new MaceController();
+        c = world(); c.dist = 5; c.dyFeet = 3.5; c.dx = 2; c.dz = 1; a = new Action();
+        drove = m.apply(a, c, cfg);
+        check("opponent above, 100% pearl chance: pearl catch chain starts at once (look down for the wind charge)", drove && a.snapAim && a.goalPitch == 90f);
+        cfg.pearlInsteadOfShield = 20;
+        MaceController strict = new MaceController(); int hits = 0;
+        for (int round = 0; round < 10; round++) {
+            strict.reset();
+            c = world(); c.dist = 20; c.dyFeet = 0; strict.apply(new Action(), c, cfg);
+            c = world(); c.dist = 5; c.dyFeet = 3.5; c.dx = 2; a = new Action();
+            if (strict.apply(a, c, cfg) && a.snapAim) hits++;
+        }
+        check("20% setting, Strict: pearl instead of shield on 2 of 10 occasions (got " + hits + ")", hits == 2);
+
+        System.out.println("Mace: after blocking, pearl catch and slam");
+        cfg = new ModConfig(); cfg.kit = Kit.MACE; cfg.pearlCatch = true; cfg.pearlAfterBlock = true; cfg.pearlInsteadOfShield = 0; cfg.maceShield = true;
+        m = new MaceController();
+        for (int i = 0; i < 4; i++) { c = world(); c.dist = 5; c.dyFeet = 3.5; c.dx = 2; m.apply(new Action(), c, cfg); }
+        c = world(); c.dist = 4; c.dyFeet = 0; a = new Action();
+        drove = m.apply(a, c, cfg);
+        check("opponent came back down after 4 ticks above: counter chain starts", drove && a.snapAim && a.goalPitch == 90f);
+        cfg.pearlAfterBlock = false; m = new MaceController();
+        for (int i = 0; i < 4; i++) { c = world(); c.dist = 5; c.dyFeet = 3.5; c.dx = 2; m.apply(new Action(), c, cfg); }
+        c = world(); c.dist = 14.5; c.dyFeet = 0; a = new Action();
+        check("with the option off: nothing special", !m.apply(a, c, cfg));
+    }
+
+    static Ctx hurtWorld(float health, boolean totem) {
+        Ctx c = world();
+        c.dist = 3; c.reachDist = 2.6; c.health = health; c.maxHealth = 20; c.offhandTotem = totem;
+        c.foodSlot = 6; c.boostSplashSlot = 7; c.boostSlot = -1; c.pearlSlot = 4;
+        return c;
+    }
+
+    static void escapeTests() {
+        System.out.println("Escape: stun-slammed at low health -> pearl away, eat, boost potions");
         ModConfig cfg = new ModConfig();
-        cfg.autoTotem = false; cfg.healPots = false; cfg.autoEat = true;
-        Utility u = new Utility(false);
-        Ctx c = base(); c.health = 5; c.foodSlot = 3; c.dist = 5; c.usingItem = false;
+        EscapeController e = new EscapeController();
+        for (int i = 0; i < 6; i++) { Ctx c = hurtWorld(20, true); e.observe(c); e.apply(new Action(), c, cfg); }
+        Ctx c = hurtWorld(8, true); e.observe(c);
         Action a = new Action();
-        u.apply(a, c, cfg, false, false);
-        check("eating owns the tick; special controllers must not replace the food slot", u.blocksSpecialControllers() && a.selectSlot == c.foodSlot && a.use && !a.attack);
+        boolean drove = e.apply(a, c, cfg);
+        PearlAim.Result r = PearlAim.solve(cfg.pearlAwayDist, -1.6);
+        check("12 health gone in one hit, now at 8 (limit 10): takes over, snaps away from the opponent", drove && a.snapAim && Math.abs(Math.abs(a.goalYaw - c.yawToTarget) - 180f) < 16f);
+        check("pitch is the one that lands the pearl " + (int) cfg.pearlAwayDist + " blocks away (" + a.goalPitch + ")", Math.abs(a.goalPitch - r.pitch) < 0.01);
+        check("it does not attack or move while doing it", !a.attack && !a.forward && !a.jump);
+        c = hurtWorld(8, true); c.yaw = a.goalYaw; c.pitch = a.goalPitch; e.observe(c); a = new Action(); e.apply(a, c, cfg);
+        check("once turned: takes the pearl", a.selectSlot == c.pearlSlot);
+        c = hurtWorld(8, true); c.yaw = a.goalYaw; c.pitch = a.goalPitch; c.selectedSlot = c.pearlSlot; e.observe(c); a = new Action(); e.apply(a, c, cfg);
+        check("pearl in hand: throws it", a.use);
+        c = hurtWorld(8, true); c.dist = 25; e.observe(c); a = new Action(); e.apply(a, c, cfg);
+        c = hurtWorld(8, true); c.dist = 25; e.observe(c); a = new Action(); e.apply(a, c, cfg);
+        check("teleported away: eats the golden apple", a.selectSlot == c.foodSlot && a.use);
+        int ticks = 0;
+        for (int i = 0; i < 12; i++) { c = hurtWorld(8, true); c.dist = 25; c.usingItem = i < 8; c.selectedSlot = c.foodSlot; e.observe(c); a = new Action(); e.apply(a, c, cfg); ticks++; if (!(a.selectSlot == c.foodSlot && a.use)) break; }
+        check("keeps eating until the apple is finished, then moves on (" + ticks + " ticks)", ticks >= 6 && ticks <= 12);
+        boolean threw = false, looked = false;
+        for (int i = 0; i < 40 && !threw; i++) {
+            c = hurtWorld(12, true); c.dist = 25; c.pitch = looked ? 90 : 10; c.selectedSlot = looked ? c.boostSplashSlot : 0;
+            e.observe(c); a = new Action(); e.apply(a, c, cfg);
+            if (a.snapAim && a.goalPitch == 90f) looked = true;
+            if (a.use && a.selectSlot == c.boostSplashSlot) threw = true;
+        }
+        check("then looks down and throws the boost potion at its feet", looked && threw);
 
-        cfg = new ModConfig();
-        cfg.autoTotem = false; cfg.autoEat = false; cfg.healPots = true;
-        u = new Utility(false);
-        c = base(); c.health = 5; c.potSlot = 2; c.selectedSlot = 0; c.pitch = 0;
-        a = new Action();
-        u.apply(a, c, cfg, false, false);
-        check("healing-pot sequence owns the tick while aiming and selecting the potion", u.blocksSpecialControllers() && a.selectSlot == c.potSlot && !a.attack);
+        System.out.println("Escape: totem pop");
+        e = new EscapeController();
+        for (int i = 0; i < 4; i++) { c = hurtWorld(20, true); e.observe(c); e.apply(new Action(), c, cfg); }
+        c = hurtWorld(19, false); e.observe(c); a = new Action();
+        check("totem used up (offhand emptied), health still high: pearls away anyway", e.apply(a, c, cfg) && a.snapAim);
+        cfg.pearlAwayOnPop = false; e = new EscapeController();
+        for (int i = 0; i < 4; i++) { c = hurtWorld(20, true); e.observe(c); e.apply(new Action(), c, cfg); }
+        c = hurtWorld(19, false); e.observe(c);
+        check("with the pop option off: does nothing", !e.apply(new Action(), c, cfg));
 
-        cfg = new ModConfig();
-        cfg.autoTotem = false; cfg.autoEat = false; cfg.healPots = false;
-        cfg.shieldBreak = true; cfg.shieldDelayMin = 0; cfg.shieldDelayMax = 0;
-        u = new Utility(false);
-        c = base(); c.tBlocking = true; c.axeSlot = 5; c.dist = 3; c.crosshairOnTarget = true;
-        a = new Action();
-        u.apply(a, c, cfg, false, true);
-        check("shield-break axe sequence owns the tick instead of being replaced by a lunge", u.blocksSpecialControllers() && a.selectSlot == c.axeSlot);
-
-        cfg = new ModConfig();
-        cfg.autoTotem = true; cfg.autoEat = false; cfg.healPots = false;
-        u = new Utility(false);
-        c = base(); c.offhandEmpty = true; c.totemSlot = 6; c.selectedSlot = 0;
-        a = new Action();
-        u.apply(a, c, cfg, false, false);
-        check("totem swap owns the hotbar until the offhand swap completes", u.blocksSpecialControllers() && a.swapTotemFrom == c.totemSlot && !a.attack);
+        System.out.println("Escape: when it must NOT trigger");
+        cfg = new ModConfig(); e = new EscapeController();
+        for (int i = 0; i < 6; i++) { c = hurtWorld(20, true); e.observe(c); e.apply(new Action(), c, cfg); }
+        c = hurtWorld(14, true); e.observe(c);
+        check("big hit but still above 10 health: no", !e.apply(new Action(), c, cfg));
+        e = new EscapeController();
+        for (int i = 0; i < 6; i++) { c = hurtWorld(12, true); e.observe(c); e.apply(new Action(), c, cfg); }
+        c = hurtWorld(9, true); e.observe(c);
+        check("low health but only a small hit (3, limit 7): no", !e.apply(new Action(), c, cfg));
+        e = new EscapeController();
+        for (int i = 0; i < 6; i++) { c = hurtWorld(20, true); e.observe(c); e.apply(new Action(), c, cfg); }
+        c = hurtWorld(8, true); c.pearlSlot = -1; e.observe(c); a = new Action();
+        check("no pearl: says so instead of freezing", !e.apply(a, c, cfg) && e.state.contains("no pearl"));
     }
 
     public static void main(String[] args) {
@@ -265,26 +465,11 @@ public class Main {
             Action t1 = r.step(base());
             check("tick 1: hits", t1.attack);
         }
-        System.out.println("Uppercut: jump + S + W release on the hit tick, then repeat after landing");
+        System.out.println("Uppercut: same tick (0)");
         {
             Rig r = plain(); r.cfg.uppercut = true; r.cfg.uppercutChance = 100; r.cfg.uppercutJumpDelay = 0;
-            r.cfg.uppercutSTapDelay = 0; r.cfg.uppercutRepeats = 2; r.cfg.sTapTicks = 3;
             Action t0 = r.step(base());
-            check("tick 0: jump + hit + S, with W released", t0.jump && t0.attack && t0.back && !t0.forward && !t0.sprint && t0.stopSprint);
-            Action repeated = null;
-            for (int i = 0; i < 14; i++) {
-                Ctx c = base(); c.cooldown = 0.1f;
-                Action next = r.step(c);
-                if (next.jump) { repeated = next; break; }
-            }
-            check("after landing: repeats jump + S without forcing another hit", repeated != null && repeated.back && !repeated.forward && !repeated.attack && repeated.stopSprint);
-
-            Rig single = plain(); single.cfg.uppercut = true; single.cfg.uppercutChance = 100;
-            single.cfg.uppercutJumpDelay = 0; single.cfg.uppercutRepeats = 1;
-            single.step(base());
-            boolean didRepeat = false;
-            for (int i = 0; i < 14; i++) { Ctx c = base(); c.cooldown = 0.1f; if (single.step(c).jump) didRepeat = true; }
-            check("repeat count 1 disables the second jump", !didRepeat);
+            check("tick 0: jump and hit together", t0.jump && t0.attack);
         }
         System.out.println("KB displacement: hit on the turn-back tick");
         {
@@ -377,6 +562,28 @@ public class Main {
             check("ready and at 2.9 blocks: hits", r.step(e).attack);
             Ctx f2 = base(); f2.cooldown = 1.0f; f2.reachDist = 3.2;
             check("ready at 3.2 (outside the 2.97 hit distance): does not swing", !r.step(f2).attack);
+            Ctx g = base(); g.cooldown = 1.0f; g.reachDist = 2.3;
+            Action tg = r.step(g);
+            check("already too close (2.3; the band starts at 2.7): backs off instead of walking in", tg.back && !tg.forward);
+            Ctx h = base(); h.cooldown = 1.0f; h.reachDist = 2.8;
+            Action th = r.step(h);
+            check("in the 2.7-3.0 band and lined up: hits, without moving forward", th.attack && !th.forward);
+            Ctx i2 = base(); i2.cooldown = 1.0f; i2.reachDist = 2.8; i2.crosshairOnTarget = false;
+            Action ti = r.step(i2);
+            check("in the band but not lined up yet: holds still, does not walk closer", !ti.attack && !ti.forward);
+            Ctx j = base(); j.cooldown = 1.0f; j.reachDist = 2.95;
+            check("hits right at the edge (2.95 blocks)", r.step(j).attack);
+        }
+        System.out.println("Ghost hits can no longer shrink the reach");
+        {
+            Rig r = plain();
+            for (int n = 0; n < 40; n++) {                         // forty swings in a row that never register
+                r.f.onAttack();
+                for (int k = 0; k < 7; k++) { Ctx c = base(); c.cooldown = 0.2f; r.f.update(c); }
+            }
+            check(String.format("after 40 ghost hits the penalty is only %.2f (it used to reach 0.60)", r.f.reachPenalty), r.f.reachPenalty <= 0.1001);
+            Ctx e = base(); e.cooldown = 1.0f; e.reachDist = 2.85;
+            check("and it still swings at 2.85 blocks (it used to stop at about 2.4)", r.step(e).attack);
         }
         System.out.println("Ghost-hit gates");
         {
@@ -424,9 +631,12 @@ public class Main {
             }
             check("same direction for 19+ of the first 20 ticks, got " + sameSide, sameSide >= 19);
         }
-        actionPriorityTests();
+        aimTests();
+        pearlAimTests();
         lungeTests();
         maceTests();
+        maceReactionTests();
+        escapeTests();
         System.out.println("\n" + pass + " passed, " + fail + " failed");
         System.exit(fail == 0 ? 0 : 1);
     }

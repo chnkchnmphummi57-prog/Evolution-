@@ -10,9 +10,9 @@ cp -r stubs/* "$W/"
 cp Main.java "$W/Main.java"
 for f in AccentColor InputMode JumpInput JumpResetMode Kit Strategy TotemMethod UiFont WatermarkStyle HudCorner; do cp $SRC/config/$f.java "$W/dev/pvpai/config/"; done
 cp $SRC/core/AiMode.java "$W/dev/pvpai/core/"
-cp $SRC/act/Action.java "$W/dev/pvpai/act/"
+cp $SRC/act/Action.java $SRC/act/AimMath.java "$W/dev/pvpai/act/"
 cp $SRC/observe/FightTracker.java "$W/dev/pvpai/observe/"
-for f in StrictController LungeController MaceController Utility; do cp $SRC/rules/$f.java "$W/dev/pvpai/rules/"; done
+for f in StrictController LungeController MaceController Utility PearlAim EscapeController; do cp $SRC/rules/$f.java "$W/dev/pvpai/rules/"; done
 python3 - "$SRC" "$W" <<'PY'
 import sys
 src, w = sys.argv[1], sys.argv[2]

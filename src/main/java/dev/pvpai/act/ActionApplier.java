@@ -32,7 +32,7 @@ import java.util.Map;
  * Mouse & keyboard mode sends REAL key events: the same two static calls the game's own keyboard and mouse handlers make for a
  * physical press (KeyBinding.setKeyPressed + KeyBinding.onKeyPressed). The attack is a real left-click press, so the game itself
  * runs its normal click logic (crosshair pick, cooldown, swing, packets) instead of us forcing an attack at a chosen moment.
- * Camera turning uses the shared degree-based smoother (see CameraSmoother), avoiding mouse-sensitivity distortion.
+ * Camera turning goes through changeLookDirection, the same call real mouse movement makes (see CameraSmoother).
  */
 public final class ActionApplier {
     private ActionApplier() { }
@@ -57,16 +57,19 @@ public final class ActionApplier {
 
     /** Press or release a key the way a keyboard/mouse event would. Only edges produce events. */
     private static void real(KeyBinding kb, boolean want) {
-        if (HELD.getOrDefault(kb, false) == want) return;
+        // The key's actual state is the truth, not a record of what we did earlier. The game clears key states on focus changes,
+        // respawns and screens; a record would then say "still held" and the key would never be pressed again.
+        if (kb.isPressed() == want) { HELD.put(kb, want); return; }
         InputUtil.Key key = keyOf(kb);
-        KeyBinding.setKeyPressed(key, want);
+        KeyBinding.setKeyPressed(key, want);                 // the call the game's keyboard handler makes
         if (want) KeyBinding.onKeyPressed(key);
-        HELD.put(kb, want);
-        if (kb.isPressed() != want) {          // Toggle-mode key (Toggle sneak/sprint): the release is ignored, tap again to flip it back
+        if (kb.isPressed() != want) kb.setPressed(want);     // fallback if the key lookup did not find the binding
+        if (kb.isPressed() != want) {                        // Toggle-mode key (Toggle sneak/sprint): the release is ignored, tap again to flip
             KeyBinding.setKeyPressed(key, true);
             KeyBinding.onKeyPressed(key);
             KeyBinding.setKeyPressed(key, false);
         }
+        HELD.put(kb, kb.isPressed());
     }
 
     public static void setUse(MinecraftClient mc, boolean want) { real(mc.options.useKey, want); }
@@ -137,20 +140,15 @@ public final class ActionApplier {
             real(o.jumpKey, a.jump);                                // the space bar
         }
 
-        // Apply the selected hotbar slot before queuing a use-key press. This matters for
-        // pearl -> wind-charge and wind-charge -> mace handoffs: the queued click must use
-        // the newly selected item, not whichever item was held at the start of the tick.
-        inventory(mc, p, a);
-
         real(o.useKey, a.use);                                      // shield block / eating / throwing
+
+        inventory(mc, p, a);
 
         if (a.aim) {
             if (a.snapAim) CameraSmoother.snap(p, a.goalYaw, a.goalPitch);   // an instant flick, sent to the server this tick
-            CameraSmoother.setGoal(a.goalYaw, a.goalPitch, a.fastAim);
+            CameraSmoother.setGoal(a.goalYaw, a.goalPitch, a.fastAim, a.track);
         }
-        // A snapped rotation invalidates the crosshair result cached from the previous frame.
-        // Re-raycast for both input modes so packet attacks obey the same hitbox gate as real clicks.
-        if (a.attack && a.snapAim && cfg.requireCrosshair) refreshCrosshair(mc, p, target, a);
+        if (a.attack && a.snapAim && cfg.inputMode == InputMode.INPUT) refreshCrosshair(mc, p, target, a);
         if (a.lunge) lunge(mc, p, a, cfg);
         if (a.attack) attack(mc, p, target, cfg);
     }
@@ -160,7 +158,6 @@ public final class ActionApplier {
      * miss. Recompute it for the new angle; if the new angle really is on the target, a click now registers like a manual one.
      */
     private static void refreshCrosshair(MinecraftClient mc, ClientPlayerEntity p, Entity target, Action a) {
-        if (target == null) { a.attack = false; return; }
         Box tight = target.getBoundingBox().expand(-0.02);
         Vec3d eye = p.getEyePos();
         Vec3d dir = Vec3d.fromPolar(p.getPitch(), p.getYaw());

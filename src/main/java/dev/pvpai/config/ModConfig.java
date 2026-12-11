@@ -8,8 +8,6 @@ import net.fabricmc.loader.api.FabricLoader;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -17,7 +15,6 @@ public final class ModConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("pvpai.json");
     private static ModConfig instance;
-    private static volatile String pendingWarning;
 
     public int configVersion = 0;            // used to migrate old saved values
     public AiMode mode = AiMode.STRICT;
@@ -53,9 +50,8 @@ public final class ModConfig {
     public int circleTicks = 30;             // circle strafing: ticks per direction (hold W + A or D around the opponent)
     public boolean uppercut = true;          // jump and hit together, then S
     public int uppercutChance = 10;
-    public int uppercutJumpDelay = 0;        // >0: hit first, jump this many ticks later. 0: together. <0: jump first, hit this many ticks later
+    public int uppercutJumpDelay = 1;        // >0: hit first, jump this many ticks later. 0: together. <0: jump first, hit this many ticks later
     public int uppercutSTapDelay = 0;        // ticks after the jump until S is pressed (0 = at the same time as the jump)
-    public int uppercutRepeats = 2;          // total jump + S-tap cycles per uppercut (1-3)
     public boolean kbDisplace = false;       // flick the camera 180 degrees, turn back the next tick, hit a tick later
     public int kbDisplaceChance = 25;
     public int kbAngle = 180;                // how far the camera flicks (180 = straight behind, 90 = to the side)
@@ -65,6 +61,8 @@ public final class ModConfig {
     // Reach
     public boolean reachSpacing = true;      // wait just outside reach, step in and hit at the edge of reach
     public double reach = 3.0;               // attack reach (eye to hitbox)
+    public double minHitReach = 2.70;        // reach spacing keeps you in the band minHitReach..(reach - margin): never walks in closer
+    public boolean swapFromWind = true;      // attribute swap borrows the WIND CHARGE's attack bar (refills in ~5 ticks), else the sword's
     public double reachMargin = 0.03;        // swing this far inside max reach; widens automatically after ghost hits
     public int reactionJitter = 0;           // Smart only: 0-N random ticks of hesitation (0 = react on the first tick)
 
@@ -104,6 +102,22 @@ public final class ModConfig {
     public int pearlPitch = 85;              // how far up to look for the pearl (degrees)
     public int pearlDelay = 20;              // ticks between the pearl and the wind-charge jump
     public int pearlCooldownTicks = 100;
+    public boolean pearlGround = false;      // chain starts with a pearl thrown up from the ground, then the wind charge pearlDelay ticks later
+    public boolean pearlAir = true;          // mid-air: throw a pearl at the opponent during the wind-charge flight
+    public double pearlMinDist = 6.0;        // ...when the opponent is at least this far away
+    public double pearlMinHeight = 3.0;      // ...or at least this high above the ground
+    public int pearlInsteadOfShield = 20;    // % chance to pearl catch instead of raising the shield when the opponent is above
+    public boolean pearlAfterBlock = true;   // after the opponent above has come down (we blocked), pearl catch and slam them
+
+    // Retreat: pearl away
+    public boolean pearlAway = true;         // pearl away when stun-slammed at low health, or after a totem pop
+    public double pearlAwayHealth = 10.0;
+    public boolean pearlAwayOnPop = true;
+    public double pearlAwayDist = 20.0;      // how far to throw the pearl
+    public int bigHitDamage = 7;             // health lost within 10 ticks that counts as a stun slam
+    public boolean escapeEat = true;         // after pearling away: eat a golden apple
+    public boolean escapePots = true;        // ...then drink/throw strength, speed and other boost potions you carry
+    public int escapeCooldownTicks = 600;
     public boolean shieldBreak = true;       // axe the opponent's shield after they block for a while
     public int shieldDelayMin = 20, shieldDelayMax = 100;
     public int shieldFailChance = 20;        // Smart only. Strict never fails.
@@ -112,6 +126,14 @@ public final class ModConfig {
     // Input and camera
     public InputMode inputMode = InputMode.INPUT;
     public JumpInput jumpInput = JumpInput.KEY;
+    // Aim lock (the camera)
+    public boolean aimLock = true;           // follow the opponent's live position every frame
+    public int aimStrength = 90;             // pursuit stiffness per second (higher = tighter)
+    public int aimMaxSpeed = 1400;           // degrees per second while turning toward the opponent. Never jumps.
+    public int aimLockCone = 8;              // degrees: inside it the camera locks on, outside it turns smoothly
+    public int aimLeadMs = -1;               // extra aim-ahead in ms. -1 = auto (half your ping, 0 in singleplayer)
+    public int aimHz = 240;                  // control loop rate inside each rendered frame
+    public double aimTickLock = 1.0;         // exact lock at tick start when within this many degrees (0 = off). Keep it small: a big value is a teleport.
     public int cameraSmoothness = 60;        // 0 = snappy, 100 = very smooth
     public int maxTurnDegPerTick = 18;
     public HotKey menuKey = HotKey.LEFT_BRACKET, toggleKey = HotKey.RIGHT_BRACKET, hudKey = HotKey.BACKSLASH;
@@ -144,32 +166,10 @@ public final class ModConfig {
     }
 
     public static void load() {
-        instance = null;
-        pendingWarning = null;
-        boolean recovered = false;
-        if (Files.exists(FILE)) {
-            try {
-                String json = Files.readString(FILE);
-                ModConfig parsed = GSON.fromJson(json, ModConfig.class);
-                if (parsed == null) throw new IllegalStateException("Config contained no JSON object");
-                instance = parsed;
-            } catch (Exception ex) {
-                Path backup = FILE.resolveSibling(FILE.getFileName() + ".corrupt-" + System.currentTimeMillis() + ".bak");
-                String backupNote;
-                try {
-                    Files.copy(FILE, backup, StandardCopyOption.COPY_ATTRIBUTES);
-                    backupNote = " Original file backed up as " + backup.getFileName() + ".";
-                } catch (IOException backupError) {
-                    backupNote = " Backup also failed: " + backupError.getMessage();
-                }
-                queueWarning("[Evolution] Config could not be read; defaults were loaded." + backupNote);
-                System.err.println("[Evolution] Failed to read config " + FILE + ": " + ex);
-                instance = new ModConfig();
-                recovered = true;
-            }
-        }
+        try {
+            if (Files.exists(FILE)) instance = GSON.fromJson(Files.readString(FILE), ModConfig.class);
+        } catch (Exception ignored) { }
         if (instance == null) instance = new ModConfig();
-
         ModConfig d = new ModConfig();           // defaults, used to repair values from older versions
         // Old saves can hold removed enum values (Kit POT, SMP...) which Gson reads as null.
         if (instance.mode == null) instance.mode = d.mode;
@@ -190,63 +190,24 @@ public final class ModConfig {
         if (instance.allowedServers == null) instance.allowedServers = new ArrayList<>();
         if (instance.lungeInput == null) instance.lungeInput = d.lungeInput;
         if (instance.uiFont == null) instance.uiFont = d.uiFont;
-
-        // Migrations must run oldest-to-newest. Each step advances the version only
-        // after its own changes, otherwise an early newer migration skips older steps.
-        boolean migrated = false;
+        if (instance.configVersion < 9) {        // v0.9: shorter lunge cooldown (the lunge now chains)
+            if (instance.lungeCooldownTicks == 30) instance.lungeCooldownTicks = 15;
+            instance.configVersion = 9;
+        }
+        if (instance.configVersion < 8) {        // v0.8: the KB displacement hit now happens on the turn-back tick
+            instance.kbHitDelay = 0;
+            instance.configVersion = 8;
+        }
         if (instance.configVersion < 7) {        // v0.7: new defaults for spacing and look
             instance.reachMargin = 0.03;
             instance.accent = AccentColor.INDIGO;
             instance.sTapChance = Math.min(instance.sTapChance, 60);
             instance.configVersion = 7;
-            migrated = true;
-        }
-        if (instance.configVersion < 8) {        // v0.8: KB displacement hit happens on the turn-back tick
-            instance.kbHitDelay = 0;
-            instance.configVersion = 8;
-            migrated = true;
-        }
-        if (instance.configVersion < 9) {        // v0.9: shorter lunge cooldown (the lunge now chains)
-            if (instance.lungeCooldownTicks == 30) instance.lungeCooldownTicks = 15;
-            instance.configVersion = 9;
-            migrated = true;
-        }
-        if (instance.configVersion < 10) {       // v0.7.5: uppercut defaults to jump + S on the hit tick
-            if (instance.uppercutJumpDelay == 1) instance.uppercutJumpDelay = 0;
-            instance.configVersion = 10;
-            migrated = true;
         }
         instance.enabled = false;
-        if (migrated || recovered) save();
-    }
-
-    private static void queueWarning(String warning) {
-        if (pendingWarning == null) pendingWarning = warning;
-        else pendingWarning += " " + warning;
-    }
-
-    /** Returns and clears the next user-visible config warning, if any. */
-    public static String consumeWarning() {
-        String warning = pendingWarning;
-        pendingWarning = null;
-        return warning;
     }
 
     public static void save() {
-        Path temp = FILE.resolveSibling(FILE.getFileName() + ".tmp");
-        try {
-            Files.createDirectories(FILE.getParent());
-            Files.writeString(temp, GSON.toJson(get()));
-            try {
-                Files.move(temp, FILE, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(temp, FILE, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException ex) {
-            queueWarning("[Evolution] Could not save config. Check that the config folder is writable.");
-            System.err.println("[Evolution] Failed to save config " + FILE + ": " + ex);
-            try { Files.deleteIfExists(temp); } catch (IOException ignored) { }
-        }
+        try { Files.writeString(FILE, GSON.toJson(get())); } catch (IOException ignored) { }
     }
-
 }

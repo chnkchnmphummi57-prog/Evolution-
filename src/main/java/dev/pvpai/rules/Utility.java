@@ -24,10 +24,6 @@ public final class Utility {
     private float swapHealth;
     private boolean eating, potting, swapDisabled;
     public String state = "idle";
-    private boolean blocksSpecialControllers;
-
-    /** True when a utility sequence owns the selected slot/use/attack actions this tick. */
-    public boolean blocksSpecialControllers() { return blocksSpecialControllers; }
 
     public Utility(boolean smart) { this.smart = smart; }
 
@@ -35,7 +31,7 @@ public final class Utility {
         sp = Shield.IDLE; blockTicks = 0; delay = -1; shieldCooldown = 0; axeTicks = 0; axeWait = 0;
         totemWait = 0; totemFails = 0; eatTicks = 0; eatWait = 0; potTicks = 0; potCooldown = 0;
         swapCheck = 0; swapFails = 0; swapDisabled = false;
-        eating = false; potting = false; blocksSpecialControllers = false; state = "idle";
+        eating = false; potting = false; state = "idle";
     }
 
     /** The kit's heavy weapon slot (axe / mace), or the sword for the other kits. Falls back to sword, then axe. */
@@ -56,18 +52,27 @@ public final class Utility {
      * charge built up by the item held BEFORE the swap, so we hold the sword while charging and swap to the heavy weapon
      * on the same tick as the attack. A watchdog turns it off if hits stop doing damage (server fixed it / not supported).
      */
+    /**
+     * The item held between hits, whose attack bar the swap borrows. The wind charge is not a weapon, so its bar refills in about
+     * 5 ticks (a mace needs ~33): holding it makes the mace hit instant. Falls back to the sword.
+     */
+    public static int holderSlot(Ctx c, ModConfig cfg) {
+        if (cfg.swapFromWind && c.windSlot >= 0) return c.windSlot;
+        return c.swordSlot;
+    }
+
     public boolean attributeSwapActive(Ctx c, ModConfig cfg) {
-        return cfg.attributeSwap && !swapDisabled && heavyKit(cfg) && c.swordSlot >= 0 && weaponSlot(c, cfg) >= 0
-                && weaponSlot(c, cfg) != c.swordSlot;
+        int holder = holderSlot(c, cfg);
+        return cfg.attributeSwap && !swapDisabled && heavyKit(cfg) && holder >= 0 && weaponSlot(c, cfg) >= 0
+                && weaponSlot(c, cfg) != holder;
     }
 
     /** Slot to hold between hits. */
     public int idleSlot(Ctx c, ModConfig cfg) {
-        return attributeSwapActive(c, cfg) ? c.swordSlot : weaponSlot(c, cfg);
+        return attributeSwapActive(c, cfg) ? holderSlot(c, cfg) : weaponSlot(c, cfg);
     }
 
     public void apply(Action a, Ctx c, ModConfig cfg, boolean combatBusy, boolean inReach) {
-        blocksSpecialControllers = false;
         if (shieldCooldown > 0) shieldCooldown--;
         if (eatWait > 0) eatWait--;
         if (potCooldown > 0) potCooldown--;
@@ -95,14 +100,6 @@ public final class Utility {
                 }
             }
         }
-        // A totem swap owns the hotbar/offhand for this tick sequence. Do not let eating,
-        // spear lunge, or mace logic replace the selected slot before the swap completes.
-        if (totemWanted && c.totemSlot >= 0) {
-            a.attack = false; a.use = false; a.jump = false;
-            blocksSpecialControllers = true;
-            state = s;
-            return;
-        }
 
         // 2) Eating: only when the opponent is not close
         int eatHp = cfg.eatHealth + (cfg.strategy == Strategy.SAFE ? 4 : 0);
@@ -114,7 +111,6 @@ public final class Utility {
             if (done || c.dist < 2.6) {
                 eating = false; eatWait = 80;
             } else {
-                blocksSpecialControllers = true;
                 a.selectSlot = c.foodSlot; a.use = true;
                 a.attack = false; a.jump = false;
                 a.forward = false; a.sprint = false; a.stopSprint = true;
@@ -128,7 +124,6 @@ public final class Utility {
         boolean potKit = cfg.healPots;
         if (!potting && potKit && c.potSlot >= 0 && c.health <= cfg.potHealth && potCooldown == 0) { potting = true; potTicks = 0; sp = Shield.IDLE; }
         if (potting) {
-            blocksSpecialControllers = true;
             potTicks++;
             a.selectSlot = c.potSlot; a.fastAim = true; a.goalPitch = 90f; a.aim = true; a.attack = false;
             if (c.selectedSlot == c.potSlot && c.pitch >= 70f && potTicks >= 2) { a.use = true; potting = false; potCooldown = 14; }
@@ -160,7 +155,6 @@ public final class Utility {
             }
         }
         if (sp == Shield.AXE) {
-            blocksSpecialControllers = true;
             axeTicks++;
             a.selectSlot = c.axeSlot; a.attack = false; a.use = false;
             s = "shield: axe";
@@ -178,7 +172,7 @@ public final class Utility {
             else if (!c.tBlocking && ++swapFails >= 3) swapDisabled = true;
         }
         if (attributeSwapActive(c, cfg) && a.attack && sp == Shield.IDLE && !eating && !potting
-                && a.selectSlot < 0 && c.selectedSlot == c.swordSlot) {
+                && a.selectSlot < 0 && c.selectedSlot == holderSlot(c, cfg)) {
             a.selectSlot = weaponSlot(c, cfg);
             swapCheck = 6; swapHealth = c.tHealth;
             s = "attr swap hit";
@@ -189,7 +183,6 @@ public final class Utility {
         if (cfg.maceShield && cfg.kit == Kit.MACE && c.offhandShield && !eating && !potting
                 && c.dyFeet >= cfg.shieldAboveHeight && Math.hypot(c.dx, c.dz) <= 8.0) {
             a.use = true; a.attack = false;
-            blocksSpecialControllers = true;
             s = "shield up (opponent above)";
         }
 
